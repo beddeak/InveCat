@@ -63,10 +63,14 @@ final class LockTimer {
     }
 
     void setInterval(int seconds) {
-        interval = clampInterval(seconds);
-        if (remaining > interval) {
-            remaining = interval;
+        int next = clampInterval(seconds);
+        if (!running) {
+            remaining = next;
+        } else if (next < interval && remaining <= interval) {
+            // Shorten a regular cycle, but keep a one-off extension set with time/add.
+            remaining = Math.min(remaining, next);
         }
+        interval = next;
     }
 
     void setRemaining(int seconds) {

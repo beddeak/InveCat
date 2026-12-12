@@ -3,7 +3,6 @@ package io.github.beddeak.invecat;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -24,11 +23,6 @@ class SharedSlotsTest {
         @Override
         public boolean similar(Stack a, Stack b) {
             return a.id().equals(b.id());
-        }
-
-        @Override
-        public boolean sameKind(Stack a, Stack b) {
-            return kind(a).equals(kind(b));
         }
 
         @Override
@@ -53,117 +47,88 @@ class SharedSlotsTest {
         }
     };
 
+    private static final Stack MARKER = new Stack("locked", 1);
+
+    private static final class Pool implements SharedSlots.Storage<Stack> {
+        final Stack[] data = new Stack[SharedSlots.SIZE];
+
+        public Stack get(int slot) { return data[slot]; }
+        public void set(int slot, Stack value) { data[slot] = value; }
+
+        Stack take(int slot) {
+            Stack before = get(slot);
+            set(slot, null);
+            return before;
+        }
+
+        void swap(int first, int second) {
+            Stack temp = get(first);
+            set(first, get(second));
+            set(second, temp);
+        }
+    }
+
     private static SharedSlots<Stack> slots() {
-        return new SharedSlots<>(STACKS);
+        return new SharedSlots<>(STACKS, new Pool(), MARKER);
     }
 
     private static Stack cobble(int amount) {
         return new Stack("cobble", amount);
     }
 
-    private static List<Stack> players(Stack... stacks) {
-        return Arrays.asList(stacks);
+    @Test
+    void mutationsAreVisibleImmediatelyAndOnlyOneWithdrawalSucceeds() {
+        Pool pool = new Pool();
+        SharedSlots<Stack> slots = new SharedSlots<>(STACKS, pool, MARKER);
+        for (int amount = 1; amount <= 64; amount++) {
+            slots.set(0, cobble(amount));
+            assertEquals(cobble(amount), pool.take(0));
+            assertNull(pool.take(0));
+            assertNull(slots.get(0));
+        }
     }
 
     @Test
-    void unchangedSlotStaysAsIs() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, cobble(10));
-        assertTrue(slots.merge(0, players(cobble(10), cobble(10))).isEmpty());
-        assertEquals(cobble(10), slots.get(0));
+    void overlappingSwapsKeepBothStacks() {
+        Pool pool = new Pool();
+        SharedSlots<Stack> slots = new SharedSlots<>(STACKS, pool, MARKER);
+        for (int x = 1; x <= 64; x++) {
+            for (int y = 1; y <= 64; y++) {
+                slots.set(0, new Stack("diamond", 1));
+                slots.set(1, cobble(x));
+                slots.set(2, cobble(y));
+                pool.swap(0, 1);
+                pool.swap(0, 2);
+                assertEquals(cobble(y), slots.get(0));
+                assertEquals(new Stack("diamond", 1), slots.get(1));
+                assertEquals(cobble(x), slots.get(2));
+            }
+        }
     }
 
     @Test
-    void amountChangesFromSeveralPlayersAddUp() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, cobble(10));
-        assertTrue(slots.merge(0, players(cobble(11), cobble(8), cobble(10))).isEmpty());
-        assertEquals(cobble(9), slots.get(0));
+    void lockedMarkersAreNeverPartOfSavedItems() {
+        Pool pool = new Pool();
+        SharedSlots<Stack> slots = new SharedSlots<>(STACKS, pool, MARKER);
+        slots.lock(39);
+        slots.clearItems();
+        assertEquals(MARKER, pool.get(39));
+        assertNull(slots.get(39));
+        slots.unlockLast();
+        assertNull(pool.get(39));
     }
 
     @Test
-    void usingUpTheStackEmptiesTheSlot() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(3, cobble(2));
-        slots.merge(3, players(null, cobble(1)));
-        assertNull(slots.get(3));
-    }
-
-    @Test
-    void twoPickupsIntoAnEmptySlotBothCount() {
-        SharedSlots<Stack> slots = slots();
-        assertTrue(slots.merge(5, players(cobble(1), cobble(2))).isEmpty());
-        assertEquals(cobble(3), slots.get(5));
-    }
-
-    @Test
-    void differentItemsInTheSameSlotComeBackAsLeftovers() {
-        SharedSlots<Stack> slots = slots();
-        Stack sand = new Stack("sand", 5);
-        List<SharedSlots.Leftover<Stack>> leftovers = slots.merge(5, players(new Stack("dirt", 3), sand));
-        assertEquals(new Stack("dirt", 3), slots.get(5));
-        assertEquals(List.of(new SharedSlots.Leftover<>(1, sand)), leftovers);
-    }
-
-    @Test
-    void amountOverTheStackLimitComesBackToWhoeverGainedIt() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, cobble(63));
-        List<SharedSlots.Leftover<Stack>> leftovers = slots.merge(0, players(cobble(64), cobble(64)));
-        assertEquals(cobble(64), slots.get(0));
-        assertEquals(List.of(new SharedSlots.Leftover<>(0, cobble(1))), leftovers);
-    }
-
-    @Test
-    void replacingTheStackKeepsWhatOthersAddedToIt() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, cobble(10));
-        Stack diamond = new Stack("diamond", 3);
-        List<SharedSlots.Leftover<Stack>> leftovers = slots.merge(0, players(diamond, cobble(12)));
-        assertEquals(diamond, slots.get(0));
-        assertEquals(List.of(new SharedSlots.Leftover<>(1, cobble(2))), leftovers);
-    }
-
-    @Test
-    void twoPlayersUsingOneToolInTheSameTickDoNotDuplicateIt() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, new Stack("pickaxe#5", 1));
-        assertTrue(slots.merge(0, players(new Stack("pickaxe#6", 1), new Stack("pickaxe#6", 1))).isEmpty());
-        assertEquals(new Stack("pickaxe#6", 1), slots.get(0));
-    }
-
-    @Test
-    void differentEditsOfOneItemKeepTheFirstAndDropNothing() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(38, new Stack("chestplate#5", 1));
-        assertTrue(slots.merge(38, players(new Stack("chestplate#6", 1), new Stack("chestplate#8", 1))).isEmpty());
-        assertEquals(new Stack("chestplate#6", 1), slots.get(38));
-    }
-
-    @Test
-    void droppingAToolBeatsSomeoneElseUsingIt() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, new Stack("pickaxe#5", 1));
-        assertTrue(slots.merge(0, players(null, new Stack("pickaxe#6", 1))).isEmpty());
-        assertNull(slots.get(0));
-    }
-
-    @Test
-    void swappingAToolOutBeatsSomeoneElseUsingIt() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, new Stack("pickaxe#5", 1));
-        Stack dirt = new Stack("dirt", 4);
-        assertTrue(slots.merge(0, players(new Stack("pickaxe#6", 1), dirt)).isEmpty());
-        assertEquals(dirt, slots.get(0));
-    }
-
-    @Test
-    void theSameNewItemOverAnOldOneIsCountedOnce() {
-        SharedSlots<Stack> slots = slots();
-        slots.set(0, cobble(10));
-        Stack dirt = new Stack("dirt", 4);
-        assertTrue(slots.merge(0, players(dirt, dirt)).isEmpty());
-        assertEquals(dirt, slots.get(0));
+    void unlockingOrChangingOrderInvalidatesPrematureHotbarPreview() {
+        var slots = slots();
+        Random random = new Random(4);
+        for (int i = 0; i < 32; i++) slots.lock(slots.pickNext(random, true));
+        int next = slots.pickNext(random, true);
+        assertTrue(slots.validNext(next, true));
+        while (slots.unlockLast() >= 0) { }
+        assertFalse(slots.validNext(next, true));
+        assertTrue(slots.validNext(next, false));
+        assertTrue(slots.validNext(slots.pickNext(random, true), true));
     }
 
     @Test

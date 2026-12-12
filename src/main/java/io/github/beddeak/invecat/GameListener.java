@@ -4,8 +4,9 @@ import io.papermc.paper.datacomponent.DataComponentTypes;
 import io.papermc.paper.datacomponent.item.Equippable;
 import io.papermc.paper.event.player.PlayerPickItemEvent;
 import org.bukkit.Material;
-import org.bukkit.Tag;
 import org.bukkit.block.Block;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.type.Shelf;
 import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.HumanEntity;
 import org.bukkit.event.Event;
@@ -27,7 +28,7 @@ import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.player.PlayerRespawnEvent;
+import com.destroystokyo.paper.event.player.PlayerPostRespawnEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
@@ -57,7 +58,7 @@ final class GameListener implements Listener {
     }
 
     @EventHandler
-    public void onRespawn(PlayerRespawnEvent event) {
+    public void onRespawn(PlayerPostRespawnEvent event) {
         plugin.game().onRespawn(event.getPlayer());
     }
 
@@ -69,7 +70,7 @@ final class GameListener implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityDeath(EntityDeathEvent event) {
         if (event.getEntity() instanceof EnderDragon dragon) {
-            plugin.game().dragonKilled(dragon.getKiller());
+            plugin.game().dragonKilled(dragon.getWorld(), dragon.getKiller());
         }
     }
 
@@ -123,13 +124,18 @@ final class GameListener implements Listener {
         }
     }
 
-    /** Decorated pots and shelves take whatever item is held, so keep the barrier out of them. */
+    /** Decorated pots and shelves take whatever item is held, and a powered shelf swaps the whole hotbar. */
     @EventHandler(ignoreCancelled = true)
     public void onInteract(PlayerInteractEvent event) {
         Block block = event.getClickedBlock();
-        if (event.getAction() == Action.RIGHT_CLICK_BLOCK && block != null
-                && (block.getType() == Material.DECORATED_POT || Tag.WOODEN_SHELVES.isTagged(block.getType()))
-                && plugin.game().lockedItem().is(event.getItem())) {
+        if (event.getAction() != Action.RIGHT_CLICK_BLOCK || block == null) {
+            return;
+        }
+        LockedItem locked = plugin.game().lockedItem();
+        BlockData data = block.getBlockData();
+        boolean takesHeld = data instanceof Shelf || block.getType() == Material.DECORATED_POT;
+        boolean swapsHotbar = data instanceof Shelf shelf && shelf.isPowered();
+        if (takesHeld && locked.is(event.getItem()) || swapsHotbar && hotbarLocked(event.getPlayer().getInventory(), locked)) {
             event.setCancelled(true);
         }
     }
@@ -139,7 +145,7 @@ final class GameListener implements Listener {
     public void onEquip(PlayerInteractEvent event) {
         Action action = event.getAction();
         ItemStack item = event.getItem();
-        if (action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK || item == null) {
+        if (item == null || action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK) {
             return;
         }
         Equippable equippable = item.getData(DataComponentTypes.EQUIPPABLE);
@@ -179,6 +185,15 @@ final class GameListener implements Listener {
                 || event.getSourceSlot() >= 0 && locked.is(inventory.getItem(event.getSourceSlot()))) {
             event.setCancelled(true);
         }
+    }
+
+    private static boolean hotbarLocked(PlayerInventory inventory, LockedItem locked) {
+        for (int slot = 0; slot < SharedSlots.HOTBAR; slot++) {
+            if (locked.is(inventory.getItem(slot))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean holdsLocked(HumanEntity player, PlayerInteractEntityEvent event) {

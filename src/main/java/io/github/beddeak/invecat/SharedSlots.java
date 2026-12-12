@@ -2,7 +2,6 @@ package io.github.beddeak.invecat;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 
@@ -23,9 +22,6 @@ final class SharedSlots<T> {
         /** Same item and data, ignoring the amount. */
         boolean similar(T a, T b);
 
-        /** Same item type; the data (durability, bundle contents, ...) may differ. */
-        boolean sameKind(T a, T b);
-
         int amount(T stack);
 
         int max(T stack);
@@ -33,25 +29,29 @@ final class SharedSlots<T> {
         T withAmount(T stack, int amount);
     }
 
-    /** Items that no longer fit where a player put them. {@code owner} is that player's index, or -1. */
-    record Leftover<T>(int owner, T stack) {
+    interface Storage<T> {
+        T get(int slot);
+        void set(int slot, T value);
     }
 
+    private final Storage<T> items;
+    private final T marker;
     private final Stacks<T> stacks;
-    private final List<T> items = new ArrayList<>(Collections.nCopies(SIZE, null));
     private final boolean[] locked = new boolean[SIZE];
     private final List<Integer> lockOrder = new ArrayList<>();
 
-    SharedSlots(Stacks<T> stacks) {
+    SharedSlots(Stacks<T> stacks, Storage<T> items, T marker) {
+        this.items = items;
+        this.marker = marker;
         this.stacks = stacks;
     }
 
     T get(int slot) {
-        return items.get(slot);
+        return locked[slot] ? null : items.get(slot);
     }
 
     void set(int slot, T stack) {
-        items.set(slot, locked[slot] ? null : stack);
+        items.set(slot, locked[slot] ? marker : stack);
     }
 
     boolean isLocked(int slot) {
@@ -71,23 +71,18 @@ final class SharedSlots<T> {
         return LOCKABLE - lockOrder.size();
     }
 
-    boolean same(T a, T b) {
-        if (a == null || b == null) {
-            return a == b;
-        }
-        return stacks.amount(a) == stacks.amount(b) && stacks.similar(a, b);
-    }
-
     /** Empties every slot and unlocks them all. */
     void reset() {
-        Collections.fill(items, null);
         Arrays.fill(locked, false);
+        clearItems();
         lockOrder.clear();
     }
 
     /** Empties every slot that is not locked. */
     void clearItems() {
-        Collections.fill(items, null);
+        for (int slot = 0; slot < SIZE; slot++) {
+            set(slot, null);
+        }
     }
 
     /** Locks {@code slot} and returns what was in it. */
@@ -96,7 +91,7 @@ final class SharedSlots<T> {
             return null;
         }
         T removed = items.get(slot);
-        items.set(slot, null);
+        items.set(slot, marker);
         locked[slot] = true;
         lockOrder.add(slot);
         return removed;
@@ -109,6 +104,7 @@ final class SharedSlots<T> {
         }
         int slot = lockOrder.removeLast();
         locked[slot] = false;
+        items.set(slot, null);
         return slot;
     }
 
@@ -130,65 +126,19 @@ final class SharedSlots<T> {
         return open.isEmpty() ? -1 : open.get(random.nextInt(open.size()));
     }
 
-    /**
-     * Decides {@code slot} from what each player now holds there.
-     * <ul>
-     * <li>Amount changes to the same item add up, so two players using or picking up the same stack in one tick
-     * both count.</li>
-     * <li>The same item type with new data (a tool that took damage, a filled bundle) is an edit of the one shared
-     * item: the first edit wins and edits never add up, or two players mining with one pickaxe would make two.</li>
-     * <li>A different item replaces the slot. Items several players dropped into an empty slot add up; another
-     * player's different item and anything over the stack limit come back as leftovers.</li>
-     * </ul>
-     */
-    List<Leftover<T>> merge(int slot, List<T> current) {
-        T base = items.get(slot);
-        T replacement = null;
-        int replacementOwner = -1;
-        int replacementAmount = 0;
-        T edited = null;
-        int delta = 0;
-        List<Leftover<T>> gains = new ArrayList<>();
-        List<Leftover<T>> leftovers = new ArrayList<>();
-        for (int owner = 0; owner < current.size(); owner++) {
-            T now = current.get(owner);
-            if (same(now, base)) {
-                continue;
-            }
-            if (base != null && (now == null || stacks.similar(now, base))) {
-                int change = (now == null ? 0 : stacks.amount(now)) - stacks.amount(base);
-                delta += change;
-                if (change > 0) {
-                    gains.add(new Leftover<>(owner, stacks.withAmount(base, change)));
+    /** Keep a preview only if it still obeys the configured order after unlock or reload. */
+    boolean validNext(int slot, boolean hotbarLast) {
+        if (slot <= KEPT || slot >= SIZE || locked[slot]) {
+            return false;
+        }
+        if (hotbarLast && slot < HOTBAR) {
+            for (int i = HOTBAR; i < SIZE; i++) {
+                if (!locked[i]) {
+                    return false;
                 }
-            } else if (base != null && stacks.sameKind(now, base)) {
-                if (edited == null) {
-                    edited = now;
-                }
-            } else if (replacement == null) {
-                replacement = now;
-                replacementOwner = owner;
-                replacementAmount = stacks.amount(now);
-            } else if (stacks.similar(now, replacement)) {
-                if (base == null) {
-                    replacementAmount += stacks.amount(now);
-                }
-            } else {
-                leftovers.add(new Leftover<>(owner, now));
             }
         }
-        int gainer = gains.isEmpty() ? -1 : gains.getFirst().owner();
-        if (replacement != null) {
-            leftovers.addAll(gains);
-            items.set(slot, fit(replacement, replacementAmount, replacementOwner, leftovers));
-        } else if (edited != null) {
-            int total = stacks.amount(edited) + delta;
-            items.set(slot, total <= 0 ? null : fit(edited, total, gainer, leftovers));
-        } else if (base != null) {
-            int total = stacks.amount(base) + delta;
-            items.set(slot, total <= 0 ? null : fit(base, total, gainer, leftovers));
-        }
-        return leftovers;
+        return true;
     }
 
     /** Stacks {@code stack} into open storage slots and returns what did not fit, or null. */
@@ -225,14 +175,5 @@ final class SharedSlots<T> {
         for (int slot : lockedSlots) {
             lock(slot);
         }
-    }
-
-    private T fit(T stack, int amount, int owner, List<Leftover<T>> leftovers) {
-        int cap = Math.max(stacks.max(stack), stacks.amount(stack));
-        if (amount > cap) {
-            leftovers.add(new Leftover<>(owner, stacks.withAmount(stack, amount - cap)));
-            amount = cap;
-        }
-        return amount == stacks.amount(stack) ? stack : stacks.withAmount(stack, amount);
     }
 }

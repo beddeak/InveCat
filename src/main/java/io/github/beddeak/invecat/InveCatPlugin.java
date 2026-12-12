@@ -2,15 +2,15 @@ package io.github.beddeak.invecat;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.GameMode;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
+import java.util.Set;
 import java.util.logging.Level;
 
 public final class InveCatPlugin extends JavaPlugin {
@@ -20,15 +20,26 @@ public final class InveCatPlugin extends JavaPlugin {
 
     private Settings settings;
     private Game game;
-    private File dataFile;
+    private StateFiles state;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         settings = Settings.load(getConfig(), getLogger());
-        dataFile = new File(getDataFolder(), "data.yml");
-        game = new Game(this);
-        loadState();
+        // Only publish a fully loaded game. Disabling after a read failure must not
+        // run shutdown/save against a partially initialized or empty inventory.
+        game = null;
+        try {
+            state = new StateFiles(getDataFolder().toPath(), getServer().getWorlds().getFirst().getUID(), getLogger());
+            Game candidate = new Game(this);
+            state.load(candidate);
+            game = candidate;
+        } catch (IOException | InvalidConfigurationException | RuntimeException e) {
+            getLogger().log(Level.SEVERE, "게임 상태를 안전하게 불러올 수 없어 InveCat을 비활성화합니다. "
+                    + "서버 버전과 plugins/InveCat/data.yml을 확인한 뒤 다시 시작하세요.", e);
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
         getServer().getPluginManager().registerEvents(new GameListener(this), this);
         InveCatCommand command = new InveCatCommand(this);
         PluginCommand pluginCommand = getCommand("invecat");
@@ -61,9 +72,13 @@ public final class InveCatPlugin extends JavaPlugin {
     }
 
     void reloadSettings() {
+        game.sync();
+        Set<GameMode> before = settings.gameModes();
         reloadConfig();
         settings = Settings.load(getConfig(), getLogger());
         game.timer().setInterval(settings.lockSeconds());
+        game.gameModesChanged(before);
+        game.checkNextSlot();
         game.updateBar();
     }
 
@@ -74,32 +89,12 @@ public final class InveCatPlugin extends JavaPlugin {
     }
 
     void saveState() {
-        YamlConfiguration yaml = new YamlConfiguration();
-        game.save(yaml);
-        try {
-            yaml.save(dataFile);
-        } catch (IOException e) {
-            getLogger().log(Level.SEVERE, "게임 상태를 저장하지 못했습니다: " + dataFile, e);
-        }
-    }
-
-    private void loadState() {
-        if (!dataFile.isFile()) {
-            return;
-        }
         try {
             YamlConfiguration yaml = new YamlConfiguration();
-            yaml.load(dataFile);
-            game.load(yaml);
-        } catch (IOException | InvalidConfigurationException | RuntimeException e) {
-            File broken = new File(getDataFolder(), "data-broken-" + System.currentTimeMillis() + ".yml");
-            getLogger().log(Level.SEVERE, "게임 상태를 읽지 못해 새로 시작합니다. 원래 파일은 " + broken.getName() + "에 남겨 둡니다.", e);
-            try {
-                Files.copy(dataFile.toPath(), broken.toPath());
-            } catch (IOException copyError) {
-                getLogger().log(Level.SEVERE, "data.yml을 백업하지 못했습니다.", copyError);
-            }
-            game = new Game(this);
+            game.save(yaml);
+            state.write(yaml);
+        } catch (IOException | RuntimeException e) {
+            getLogger().log(Level.SEVERE, "게임 상태를 저장하지 못했습니다. 이전 data.yml을 유지합니다.", e);
         }
     }
 }

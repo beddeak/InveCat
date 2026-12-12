@@ -61,6 +61,36 @@ class LockTimerTest {
     }
 
     @Test
+    void reloadPreservesExtendedCountdownOnlyUntilTheNextLock() {
+        LockTimer timer = new LockTimer(90);
+        timer.start();
+        timer.setRemaining(130);
+        timer.setInterval(90);
+        assertEquals(130, timer.remaining());
+        for (int i = 0; i < 129; i++) {
+            assertFalse(timer.tick());
+        }
+        assertTrue(timer.tick());
+        assertEquals(90, timer.remaining());
+    }
+
+    @Test
+    void pausedExtensionSurvivesIntervalUpdates() {
+        LockTimer timer = new LockTimer(600);
+        timer.start();
+        timer.pause();
+        timer.add(300);
+        timer.setInterval(60);
+        assertTrue(timer.paused());
+        assertEquals(900, timer.remaining());
+        timer.resume();
+        timer.tick();
+        assertEquals(899, timer.remaining());
+        timer.stop();
+        assertEquals(60, timer.remaining());
+    }
+
+    @Test
     void bareNumbersUseTheGivenUnit() {
         assertEquals(OptionalInt.of(600), LockTimer.parseSeconds("10", 60));
         assertEquals(OptionalInt.of(10), LockTimer.parseSeconds("10", 1));

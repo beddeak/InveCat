@@ -1,6 +1,5 @@
 package io.github.beddeak.invecat;
 
-import io.github.beddeak.invecat.SharedSlots.Leftover;
 import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.sound.Sound;
@@ -11,6 +10,7 @@ import net.kyori.adventure.title.Title;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.configuration.ConfigurationSection;
@@ -19,12 +19,12 @@ import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.CraftingInventory;
 import org.bukkit.inventory.PlayerInventory;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,11 +42,6 @@ final class Game {
         @Override
         public boolean similar(ItemStack a, ItemStack b) {
             return a.isSimilar(b);
-        }
-
-        @Override
-        public boolean sameKind(ItemStack a, ItemStack b) {
-            return a.getType() == b.getType();
         }
 
         @Override
@@ -78,12 +73,11 @@ final class Game {
 
     private final InveCatPlugin plugin;
     private final LockedItem lockedItem;
-    private final SharedSlots<ItemStack> shared = new SharedSlots<>(ITEMS);
+    private final LinkedInventory storage = LinkedInventory.create();
+    private final SharedSlots<ItemStack> shared;
     private final LockTimer timer;
     private final Credits credits;
     private final Random random = new Random();
-    /** Online players whose inventory is not the shared one yet; they are overwritten, never read. */
-    private final Set<UUID> fresh = new HashSet<>();
     private final Map<UUID, String> players = new LinkedHashMap<>();
     private final BossBar bar = BossBar.bossBar(Component.empty(), 1f, BossBar.Color.GREEN, BossBar.Overlay.PROGRESS);
     private Phase phase = Phase.IDLE;
@@ -95,6 +89,7 @@ final class Game {
     Game(InveCatPlugin plugin) {
         this.plugin = plugin;
         this.lockedItem = new LockedItem(plugin);
+        this.shared = new SharedSlots<>(ITEMS, storage, lockedItem.item());
         this.timer = new LockTimer(plugin.settings().lockSeconds());
         this.credits = new Credits(plugin);
     }
@@ -149,7 +144,6 @@ final class Game {
         credits.cancel();
         shared.reset();
         players.clear();
-        fresh.clear();
         elapsed = 0;
         finisher = null;
         phase = Phase.RUNNING;
@@ -161,16 +155,14 @@ final class Game {
                 continue;
             }
             if (player.isDead()) {
-                fresh.add(player.getUniqueId());
                 continue;
             }
-            player.closeInventory();
+            attach(player);
             AttributeInstance maxHealth = player.getAttribute(Attribute.MAX_HEALTH);
             player.setHealth(maxHealth == null ? 20 : maxHealth.getValue());
             player.setFoodLevel(20);
             player.setSaturation(5f);
         }
-        pushAll(null);
         Bukkit.getServer().showTitle(Title.title(Component.text("인벤토리 공유 시작!", NamedTextColor.GOLD, TextDecoration.BOLD),
                 Component.text(LockTimer.words(timer.interval()) + "마다 한 칸씩 사라집니다 · 목표: 엔더 드래곤", NamedTextColor.YELLOW),
                 LOCK_TIMES));
@@ -190,14 +182,16 @@ final class Game {
         if (phase == Phase.IDLE) {
             return;
         }
-        sync();
+        if (phase == Phase.RUNNING) {
+            release();
+        }
         phase = Phase.IDLE;
         timer.stop();
         credits.cancel();
-        fresh.clear();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            strip(player);
-        }
+        players.clear();
+        shared.reset();
+        finisher = null;
+        nextSlot = -1;
         plugin.saveState();
         updateBar();
     }
@@ -220,61 +214,58 @@ final class Game {
         return true;
     }
 
-    /** Called once per tick: merges what every participant changed into the shared inventory and hands it back out. */
+    /** Only repair membership and barrier markers. There are no per-player item copies to merge. */
     void sync() {
-        sync(null);
+        if (phase != Phase.RUNNING) {
+            return;
+        }
+        Player first = null;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player.isDead()) {
+                continue;
+            }
+            boolean linked = storage.linked(player);
+            if (plays(player)) {
+                if (!linked) {
+                    attach(player);
+                }
+                if (first == null) {
+                    first = player;
+                }
+            } else if (linked) {
+                leave(player);
+            }
+        }
+        if (first != null && shared.openCount() < SharedSlots.SIZE) {
+            repairMarkers(first);
+        }
     }
 
-    /** {@code include} takes part even though it is dead or leaving. */
-    private void sync(Player include) {
-        if (phase == Phase.IDLE) {
-            return;
-        }
-        List<Player> online = participants();
-        if (include != null && !online.contains(include)) {
-            online.add(include);
-        }
-        if (online.isEmpty()) {
-            return;
-        }
-        List<ItemStack[]> raws = new ArrayList<>(online.size());
-        List<Player> readers = new ArrayList<>();
-        List<ItemStack[]> views = new ArrayList<>();
-        List<Leftover<ItemStack>> leftovers = new ArrayList<>();
-        List<Integer> locked = shared.lockedSlots();
-        for (Player player : online) {
-            ItemStack[] raw = read(player);
-            raws.add(raw);
-            if (fresh.contains(player.getUniqueId())) {
-                continue;
-            }
-            for (int slot : locked) {
-                if (raw[slot] != null && !lockedItem.is(raw[slot])) {
-                    leftovers.add(new Leftover<>(readers.size(), raw[slot].clone()));
-                }
-            }
-            readers.add(player);
-            views.add(raw);
-        }
+    /** A command or another plugin can put a real item on top of a locked marker. */
+    private void repairMarkers(Player at) {
+        PlayerInventory inventory = at.getInventory();
         for (int slot = 0; slot < SharedSlots.SIZE; slot++) {
-            if (shared.isLocked(slot) || !changed(slot, views)) {
-                continue;
+            ItemStack current = inventory.getItem(slot);
+            if (shared.isLocked(slot)) {
+                if (!lockedItem.is(current)) {
+                    ItemStack displaced = current == null || current.isEmpty() ? null : current.clone();
+                    shared.set(slot, null);
+                    if (displaced != null) {
+                        ItemStack excess = shared.insert(displaced);
+                        if (excess != null) {
+                            drop(at, excess);
+                        }
+                    }
+                }
+            } else if (lockedItem.is(current)) {
+                shared.set(slot, null);
             }
-            List<ItemStack> column = new ArrayList<>(views.size());
-            for (ItemStack[] view : views) {
-                ItemStack now = open(view[slot]);
-                column.add(now == null ? null : now.clone());
-            }
-            leftovers.addAll(shared.merge(slot, column));
         }
-        for (Leftover<ItemStack> leftover : leftovers) {
-            ItemStack rest = shared.insert(leftover.stack());
-            if (rest != null) {
-                drop(leftover.owner() >= 0 ? readers.get(leftover.owner()) : anyone(online), rest);
-            }
-        }
-        for (int i = 0; i < online.size(); i++) {
-            write(online.get(i), raws.get(i));
+    }
+
+    void checkNextSlot() {
+        if (phase == Phase.RUNNING && !shared.validNext(nextSlot, plugin.settings().hotbarLast())) {
+            nextSlot = shared.pickNext(random, plugin.settings().hotbarLast());
         }
     }
 
@@ -294,19 +285,23 @@ final class Game {
             }
         }
         updateBar();
-        if (phase != Phase.IDLE && ++sinceSave >= SAVE_EVERY) {
+        if (phase == Phase.RUNNING && ++sinceSave >= SAVE_EVERY) {
             plugin.saveState();
         }
     }
 
     /** Locks up to {@code count} slots right now and returns how many disappeared. */
     int lock(int count) {
-        if (phase == Phase.IDLE) {
+        if (phase != Phase.RUNNING) {
             return 0;
         }
         sync();
         boolean hotbarLast = plugin.settings().hotbarLast();
         List<Player> online = participants();
+        if (online.isEmpty()) {
+            return 0;
+        }
+        checkNextSlot();
         List<Integer> done = new ArrayList<>();
         List<Component> notes = new ArrayList<>();
         for (int i = 0; i < count && shared.lockableCount() > 0; i++) {
@@ -321,7 +316,6 @@ final class Game {
         if (done.isEmpty()) {
             return 0;
         }
-        pushAll(null);
         int open = shared.openCount();
         String names = done.stream().map(Game::slotName).collect(Collectors.joining(", "));
         Bukkit.getServer().showTitle(Title.title(
@@ -342,7 +336,7 @@ final class Game {
 
     /** Brings back up to {@code count} of the most recently locked slots and returns how many came back. */
     int unlock(int count) {
-        if (phase == Phase.IDLE) {
+        if (phase != Phase.RUNNING) {
             return 0;
         }
         sync();
@@ -357,10 +351,7 @@ final class Game {
         if (done.isEmpty()) {
             return 0;
         }
-        if (nextSlot < 0 || shared.isLocked(nextSlot)) {
-            nextSlot = shared.pickNext(random, plugin.settings().hotbarLast());
-        }
-        pushAll(null);
+        checkNextSlot();
         String names = done.stream().map(Game::slotName).collect(Collectors.joining(", "));
         Bukkit.getServer().playSound(UNLOCK_SOUND);
         broadcast(Component.text(names + " 칸이 돌아왔습니다! 남은 칸 " + shared.openCount() + "/" + SharedSlots.SIZE, NamedTextColor.GREEN));
@@ -369,20 +360,25 @@ final class Game {
         return done.size();
     }
 
-    void dragonKilled(Player killer) {
-        if (phase != Phase.RUNNING) {
+    void dragonKilled(World world, Player killer) {
+        if (phase != Phase.RUNNING || timer.paused() || world.getEnvironment() != World.Environment.THE_END
+                || (killer != null && !plays(killer))
+                || participants().stream().noneMatch(player -> player.getWorld().equals(world))) {
             return;
         }
-        sync();
+        release();
         phase = Phase.CLEARED;
         finisher = killer == null ? null : killer.getName();
+        shared.clearItems();
         plugin.saveState();
         updateBar();
         credits.play(roll());
     }
 
     void playCredits() {
-        credits.play(roll());
+        if (phase == Phase.CLEARED) {
+            credits.play(roll());
+        }
     }
 
     Credits.Roll roll() {
@@ -390,11 +386,11 @@ final class Game {
     }
 
     void onJoin(Player player) {
-        if (phase == Phase.IDLE) {
+        if (phase == Phase.RUNNING && plays(player) && !player.isDead()) {
+            attach(player);
+        } else {
             strip(player);
-            return;
         }
-        fresh.add(player.getUniqueId());
         updateBar();
         if (phase == Phase.RUNNING && timer.paused() && player.hasPermission(InveCatPlugin.ADMIN)) {
             player.sendMessage(InveCatPlugin.PREFIX.append(Component.text(
@@ -402,93 +398,135 @@ final class Game {
         }
     }
 
-    void onQuit(Player player) {
-        if (phase == Phase.IDLE) {
-            return;
-        }
-        if (plays(player) && !player.isDead() && !fresh.contains(player.getUniqueId())) {
+    private void attach(Player player) {
+        if (!storage.linked(player)) {
+            // Finish the old personal menu before the player can write into the shared pool.
             player.closeInventory();
-            sync(player);
+            player.setItemOnCursor(null);
+            storage.link(player);
         }
-        fresh.remove(player.getUniqueId());
+        players.putIfAbsent(player.getUniqueId(), player.getName());
+    }
+
+    void onQuit(Player player) {
+        if (phase == Phase.RUNNING && storage.linked(player)) {
+            leave(player);
+            plugin.saveState();
+        }
+    }
+
+    private void leave(Player player) {
+        if (storage.linked(player)) {
+            // Paper saves the player's personal inventory after the quit event.
+            try {
+                player.closeInventory();
+            } finally {
+                storage.unlink(player);
+            }
+        }
+    }
+
+    /** Settle all menus before making the documented final copy for online players. */
+    private void release() {
+        sync();
+        List<? extends Player> linked = Bukkit.getOnlinePlayers().stream().filter(storage::linked).toList();
+        for (Player player : linked) {
+            player.closeInventory();
+        }
+        ItemStack[] finalItems = snapshot();
+        for (Player player : linked) {
+            storage.unlink(player);
+            player.getInventory().setContents(finalItems);
+        }
     }
 
     void onDeath(PlayerDeathEvent event) {
         Player player = event.getPlayer();
-        if (phase == Phase.IDLE || !plays(player)) {
+        if (phase != Phase.RUNNING || !storage.linked(player)) {
             return;
         }
-        UUID id = player.getUniqueId();
-        if (fresh.contains(id)) {
-            if (!event.getKeepInventory()) {
-                event.getDrops().clear();
-            }
-            return;
-        }
-        if (event.getKeepInventory()) {
-            fresh.add(id);
-            return;
-        }
-        sync(player);
-        fresh.add(id);
-        List<ItemStack> drops = event.getDrops();
-        drops.clear();
-        boolean any = false;
-        for (int slot = 0; slot < SharedSlots.SIZE; slot++) {
-            ItemStack item = shared.get(slot);
-            if (item != null && !shared.isLocked(slot)) {
-                any = true;
-                if (!item.containsEnchantment(Enchantment.VANISHING_CURSE)) {
-                    drops.add(item.clone());
+        // Paper already built the normal drop list. Keep other plugins' drops and vanilla
+        // curse handling. Detach before vanilla clears this player's inventory on death.
+        storage.unlink(player);
+        event.getDrops().removeIf(lockedItem::is);
+        if (!event.getKeepInventory()) {
+            for (Player other : Bukkit.getOnlinePlayers()) {
+                if (!other.equals(player) && storage.linked(other) && !other.isDead()) {
+                    drainMenu(other, event.getDrops());
                 }
             }
-        }
-        shared.clearItems();
-        pushAll(player);
-        if (any) {
-            Location at = player.getLocation();
-            broadcast(Component.text(player.getName() + "이(가) 죽어서 공유 인벤토리가 전부 떨어졌습니다! ("
-                    + at.getWorld().getName() + " " + at.getBlockX() + ", " + at.getBlockY() + ", " + at.getBlockZ() + ")",
-                    NamedTextColor.RED));
+            shared.clearItems();
+            if (!event.getDrops().isEmpty()) {
+                Location at = player.getLocation();
+                broadcast(Component.text(player.getName() + "이(가) 죽어서 공유 아이템이 떨어졌습니다! ("
+                        + at.getWorld().getName() + " " + at.getBlockX() + ", " + at.getBlockY() + ", " + at.getBlockZ() + ")",
+                        NamedTextColor.RED));
+            }
         }
         plugin.saveState();
     }
 
+    private void drainMenu(Player player, List<ItemStack> drops) {
+        ItemStack cursor = player.getItemOnCursor().clone();
+        player.setItemOnCursor(null);
+        addToDrops(cursor, drops);
+        if (player.getOpenInventory().getTopInventory() instanceof CraftingInventory table) {
+            ItemStack[] matrix = table.getMatrix();
+            for (ItemStack item : matrix) {
+                addToDrops(item, drops);
+            }
+            table.setMatrix(new ItemStack[matrix.length]);
+        }
+        player.closeInventory();
+    }
+
+    private void addToDrops(ItemStack item, List<ItemStack> drops) {
+        if (item != null && !item.isEmpty() && !lockedItem.is(item)
+                && !item.containsEnchantment(Enchantment.VANISHING_CURSE)) {
+            drops.add(item.clone());
+        }
+    }
+
     void onRespawn(Player player) {
-        if (phase != Phase.IDLE) {
-            fresh.add(player.getUniqueId());
+        if (phase == Phase.RUNNING && plays(player)) {
+            attach(player);
         }
     }
 
     void onGameModeChange(Player player, GameMode to) {
-        if (phase == Phase.IDLE) {
+        if (phase != Phase.RUNNING) {
             return;
         }
-        boolean was = plays(player);
         boolean will = plugin.settings().gameModes().contains(to);
-        if (was == will) {
-            return;
-        }
-        UUID id = player.getUniqueId();
-        if (will) {
-            fresh.add(id);
-            return;
-        }
-        if (!player.isDead() && !fresh.contains(id)) {
-            sync(player);
-        }
-        fresh.remove(id);
-        PlayerInventory inventory = player.getInventory();
-        for (int slot = 0; slot < SharedSlots.SIZE; slot++) {
-            inventory.setItem(slot, null);
+        if (plays(player) != will) {
+            transition(player, will);
         }
     }
 
-    /** Merges once more before the server stops. The state itself is saved by the plugin. */
+    void gameModesChanged(Set<GameMode> before) {
+        if (phase == Phase.RUNNING) {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                if (before.contains(player.getGameMode()) != plays(player)) {
+                    transition(player, plays(player));
+                }
+            }
+        }
+    }
+
+    private void transition(Player player, boolean entering) {
+        if (!entering) {
+            leave(player);
+        } else if (!player.isDead()) {
+            attach(player);
+        }
+    }
+
     void shutdown() {
-        sync();
         credits.cancel();
         for (Player player : Bukkit.getOnlinePlayers()) {
+            if (phase == Phase.RUNNING) {
+                leave(player);
+            }
             player.hideBossBar(bar);
         }
     }
@@ -543,10 +581,7 @@ final class Game {
         yaml.set("elapsed", elapsed);
         yaml.set("next-slot", nextSlot);
         yaml.set("locked", shared.lockedSlots());
-        ItemStack[] items = new ItemStack[SharedSlots.SIZE];
-        for (int slot = 0; slot < SharedSlots.SIZE; slot++) {
-            items[slot] = shared.get(slot);
-        }
+        ItemStack[] items = snapshot();
         yaml.set("items", Base64.getEncoder().encodeToString(ItemStack.serializeItemsAsBytes(items)));
         ConfigurationSection section = yaml.createSection("players");
         players.forEach((id, name) -> section.set(id.toString(), name));
@@ -560,11 +595,8 @@ final class Game {
             return;
         }
         List<ItemStack> items = new ArrayList<>();
-        String encoded = yaml.getString("items", "");
-        if (!encoded.isEmpty()) {
-            for (ItemStack item : ItemStack.deserializeItemsFromBytes(Base64.getDecoder().decode(encoded))) {
-                items.add(item == null || item.isEmpty() ? null : item);
-            }
+        for (ItemStack item : StateFiles.readItems(yaml)) {
+            items.add(item == null || item.isEmpty() ? null : item);
         }
         List<Integer> locked = yaml.getIntegerList("locked").stream()
                 .filter(slot -> slot >= 0 && slot < SharedSlots.SIZE && slot != SharedSlots.KEPT).distinct().toList();
@@ -579,17 +611,12 @@ final class Game {
         elapsed = Math.max(0, yaml.getLong("elapsed"));
         finisher = yaml.getString("finisher");
         nextSlot = yaml.getInt("next-slot", -1);
-        if (nextSlot < 0 || nextSlot >= SharedSlots.SIZE || nextSlot == SharedSlots.KEPT || shared.isLocked(nextSlot)) {
-            nextSlot = shared.pickNext(random, plugin.settings().hotbarLast());
-        }
         phase = saved;
+        checkNextSlot();
         timer.start();
-        timer.setRemaining(Math.min(yaml.getInt("remaining", timer.interval()), timer.interval()));
+        timer.setRemaining(yaml.getInt("remaining", timer.interval()));
         if (phase == Phase.RUNNING) {
             timer.pause();
-        }
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            fresh.add(player.getUniqueId());
         }
     }
 
@@ -629,7 +656,7 @@ final class Game {
             case DROP -> {
                 Player at = anyone(online);
                 drop(at, removed);
-                fate = at == null ? "떨어뜨릴 곳이 없어 사라졌습니다" : at.getName() + " 발밑에 떨어졌습니다";
+                fate = at.getName() + " 발밑에 떨어졌습니다";
             }
             default -> {
                 ItemStack rest = shared.insert(removed);
@@ -638,7 +665,7 @@ final class Game {
                 } else {
                     Player at = anyone(online);
                     drop(at, rest);
-                    String where = at == null ? "떨어뜨릴 곳이 없어 사라졌습니다" : at.getName() + " 발밑에 떨어졌습니다";
+                    String where = at.getName() + " 발밑에 떨어졌습니다";
                     fate = rest.getAmount() < removed.getAmount() ? "일부만 옮기고 나머지는 " + where : "빈 칸이 없어 " + where;
                 }
             }
@@ -648,51 +675,13 @@ final class Game {
                 .append(Component.text(" ×" + removed.getAmount() + ": " + fate, NamedTextColor.GRAY));
     }
 
-    private boolean changed(int slot, List<ItemStack[]> views) {
-        ItemStack base = shared.get(slot);
-        for (ItemStack[] view : views) {
-            if (!shared.same(open(view[slot]), base)) {
-                return true;
-            }
+    private ItemStack[] snapshot() {
+        ItemStack[] items = new ItemStack[SharedSlots.SIZE];
+        for (int slot = 0; slot < items.length; slot++) {
+            ItemStack item = shared.get(slot);
+            items[slot] = lockedItem.is(item) ? null : item;
         }
-        return false;
-    }
-
-    /** A locked-slot barrier that shows up in an open slot counts as empty. */
-    private ItemStack open(ItemStack raw) {
-        return lockedItem.is(raw) ? null : raw;
-    }
-
-    private static ItemStack[] read(Player player) {
-        PlayerInventory inventory = player.getInventory();
-        ItemStack[] raw = new ItemStack[SharedSlots.SIZE];
-        for (int slot = 0; slot < SharedSlots.SIZE; slot++) {
-            ItemStack item = inventory.getItem(slot);
-            raw[slot] = item == null || item.isEmpty() ? null : item;
-        }
-        return raw;
-    }
-
-    /** Makes {@code player}'s inventory match the shared one; {@code raw} is what they have now. */
-    private void write(Player player, ItemStack[] raw) {
-        PlayerInventory inventory = player.getInventory();
-        for (int slot = 0; slot < SharedSlots.SIZE; slot++) {
-            ItemStack want = shared.isLocked(slot) ? lockedItem.item() : shared.get(slot);
-            if (!shared.same(raw[slot], want)) {
-                inventory.setItem(slot, want);
-            }
-        }
-        fresh.remove(player.getUniqueId());
-        players.putIfAbsent(player.getUniqueId(), player.getName());
-    }
-
-    /** Writes the shared inventory to every participant without reading their changes first. */
-    private void pushAll(Player except) {
-        for (Player player : participants()) {
-            if (!player.equals(except)) {
-                write(player, read(player));
-            }
-        }
+        return items;
     }
 
     private void strip(Player player) {
@@ -705,14 +694,10 @@ final class Game {
     }
 
     private Player anyone(List<Player> online) {
-        return online.isEmpty() ? null : online.get(random.nextInt(online.size()));
+        return online.get(random.nextInt(online.size()));
     }
 
     private void drop(Player at, ItemStack stack) {
-        if (at == null) {
-            plugin.getLogger().warning("떨어뜨릴 곳이 없어 아이템이 사라졌습니다: " + stack);
-            return;
-        }
         int max = Math.max(1, stack.getMaxStackSize());
         for (int left = stack.getAmount(); left > 0; left -= max) {
             at.getWorld().dropItem(at.getLocation(), stack.asQuantity(Math.min(left, max)));

@@ -55,7 +55,12 @@ final class InveCatCommand implements CommandExecutor, TabCompleter {
                     error(sender, "진행 중인 게임이 없습니다.");
                     return true;
                 }
+                boolean wasCleared = game.phase() == Game.Phase.CLEARED;
                 game.stop();
+                if (wasCleared) {
+                    reply(sender, "클리어 화면을 닫았습니다.");
+                    return true;
+                }
                 Game.broadcast(Component.text("게임 종료! 사라진 칸이 돌아오고 각자 지금 인벤토리를 그대로 가집니다.", NamedTextColor.YELLOW));
             }
             case "pause" -> {
@@ -77,7 +82,9 @@ final class InveCatCommand implements CommandExecutor, TabCompleter {
             case "lock", "unlock" -> lock(sender, args, label, sub.equals("lock"));
             case "status" -> status(sender);
             case "credits" -> {
-                if (admin) {
+                if (game.phase() != Game.Phase.CLEARED) {
+                    error(sender, "아직 클리어 기록이 없습니다.");
+                } else if (admin) {
                     game.playCredits();
                 } else {
                     Credits.summary(game.roll()).forEach(sender::sendMessage);
@@ -131,13 +138,14 @@ final class InveCatCommand implements CommandExecutor, TabCompleter {
             timer.setRemaining(seconds.getAsInt());
         }
         game.updateBar();
+        plugin.saveState();
         String change = add ? (seconds.getAsInt() >= 0 ? "+" : "-") + LockTimer.words(Math.abs(seconds.getAsInt())) + " → " : "";
         Game.broadcast(Component.text("한 칸 사라지기까지 " + change + LockTimer.words(timer.remaining()), NamedTextColor.YELLOW));
     }
 
     private void lock(CommandSender sender, String[] args, String label, boolean lock) {
         Game game = plugin.game();
-        if (game.phase() == Game.Phase.IDLE) {
+        if (game.phase() != Game.Phase.RUNNING) {
             error(sender, "진행 중인 게임이 없습니다. 먼저 /" + label + " start");
             return;
         }
@@ -155,6 +163,10 @@ final class InveCatCommand implements CommandExecutor, TabCompleter {
         }
         if (count < 1 || count > SharedSlots.LOCKABLE) {
             error(sender, "사용법: /" + label + (lock ? " lock [개수]  지금 바로 칸을 없앱니다." : " unlock [개수|all]  가장 최근에 사라진 칸부터 되돌립니다."));
+            return;
+        }
+        if (lock && game.participants().isEmpty()) {
+            error(sender, "아이템을 안전하게 옮기려면 살아 있는 참가자가 한 명 이상 필요합니다.");
             return;
         }
         int done = lock ? game.lock(count) : game.unlock(count);
@@ -175,14 +187,14 @@ final class InveCatCommand implements CommandExecutor, TabCompleter {
         if (game.phase() == Game.Phase.IDLE) {
             return;
         }
-        String next = game.phase() == Game.Phase.RUNNING && game.nextSlot() >= 0
+        String next = game.phase() == Game.Phase.RUNNING && plugin.settings().showNextSlot() && game.nextSlot() >= 0
                 ? " · 다음: " + Game.slotName(game.nextSlot()) + " (" + LockTimer.clock(timer.remaining()) + " 뒤)" : "";
         line(sender, "남은 칸 " + game.openCount() + "/" + SharedSlots.SIZE + next + " · 진행 시간 " + LockTimer.clock(game.elapsed()));
         List<Integer> locked = game.lockedSlots();
         if (!locked.isEmpty()) {
             line(sender, "사라진 칸: " + locked.stream().map(Game::slotName).collect(Collectors.joining(", ")));
         }
-        List<String> names = game.participants().stream().map(Player::getName).toList();
+        List<String> names = game.phase() == Game.Phase.RUNNING ? game.participants().stream().map(Player::getName).toList() : List.of();
         line(sender, "공유 중: " + (names.isEmpty() ? "없음" : String.join(", ", names) + " (" + names.size() + "명)"));
     }
 
