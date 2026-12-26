@@ -6,13 +6,9 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.inventory.ItemStack;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -36,7 +32,8 @@ final class StateFiles {
             return;
         }
         YamlConfiguration yaml = new YamlConfiguration();
-        yaml.loadFromString(Files.readString(file, StandardCharsets.UTF_8));
+        String source = Files.readString(file, StandardCharsets.UTF_8);
+        yaml.loadFromString(source);
         boolean legacy = !yaml.contains("world");
         if (!legacy && !world.equals(uuid(yaml.getString("world", "")))) {
             Path archive = file.resolveSibling("data-old-" + System.currentTimeMillis() + ".yml");
@@ -48,7 +45,16 @@ final class StateFiles {
         if (phase != Game.Phase.IDLE) {
             validateProgress(yaml);
         }
+        if (yaml.contains("format") && (yaml.getInt("format") != 2
+                || (phase != Game.Phase.IDLE && !yaml.isString("session")))) {
+            throw new IllegalArgumentException("지원하지 않는 저장 형식이거나 게임 번호가 누락되었습니다.");
+        }
         game.load(yaml);
+        if (phase != Game.Phase.IDLE && !yaml.contains("session")) {
+            Path archive = file.resolveSibling("data-pre-1.0.1-" + UUID.randomUUID() + ".yml");
+            AtomicFiles.write(archive, source);
+            logger.warning("개인 백업이 없던 버전의 진행 상태를 보관했습니다. " + archive.getFileName());
+        }
         if (legacy) {
             logger.warning("월드 식별자가 없는 구버전 data.yml을 현재 기본 월드에 연결합니다. "
                     + "이후 월드가 바뀌면 기존 게임은 별도 보관됩니다.");
@@ -58,15 +64,7 @@ final class StateFiles {
 
     void write(YamlConfiguration yaml) throws IOException {
         yaml.set("world", world.toString());
-        Files.createDirectories(file.getParent());
-        Path temp = Files.createTempFile(file.getParent(), "data-", ".tmp");
-        try {
-            Files.writeString(temp, yaml.saveToString(), StandardCharsets.UTF_8,
-                    StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.SYNC);
-            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temp);
-        }
+        AtomicFiles.write(file, yaml.saveToString());
     }
 
     private static void validateProgress(YamlConfiguration yaml) {
@@ -103,18 +101,8 @@ final class StateFiles {
 
     static ItemStack[] readItems(YamlConfiguration yaml) {
         require(yaml.isString("items"), "items");
-        byte[] bytes = Base64.getDecoder().decode(yaml.getString("items", ""));
-        // Paper 26.3 allocates its arrays directly from the lengths in the stream.
-        // Validate the v1 frame before asking Paper to deserialize individual stacks.
-        ByteBuffer frame = ByteBuffer.wrap(bytes);
-        require(frame.remaining() >= 5 && frame.get() == 1 && frame.getInt() == SharedSlots.SIZE, "items");
-        for (int slot = 0; slot < SharedSlots.SIZE; slot++) {
-            require(frame.remaining() >= Integer.BYTES, "items");
-            int length = frame.getInt();
-            require(length >= 0 && length <= frame.remaining(), "items");
-            frame.position(frame.position() + length);
-        }
-        require(!frame.hasRemaining(), "items");
+        byte[] bytes = ItemFrame.decode(yaml.getString("items"), SharedSlots.SIZE);
+
         ItemStack[] items = ItemStack.deserializeItemsFromBytes(bytes);
         require(items.length == SharedSlots.SIZE, "items");
         for (int slot : yaml.getIntegerList("locked")) {

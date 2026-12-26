@@ -18,6 +18,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
 import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.CraftingInventory;
 import org.bukkit.inventory.PlayerInventory;
@@ -72,6 +73,9 @@ final class Game {
     private static final int SAVE_EVERY = 60;
 
     private final InveCatPlugin plugin;
+    private final PersonalBackups originals;
+    private UUID session = UUID.randomUUID();
+    private final Set<UUID> blocked = new java.util.HashSet<>();
     private final LockedItem lockedItem;
     private final LinkedInventory storage = LinkedInventory.create();
     private final SharedSlots<ItemStack> shared;
@@ -88,6 +92,7 @@ final class Game {
 
     Game(InveCatPlugin plugin) {
         this.plugin = plugin;
+        this.originals = new PersonalBackups(plugin);
         this.lockedItem = new LockedItem(plugin);
         this.shared = new SharedSlots<>(ITEMS, storage, lockedItem.item());
         this.timer = new LockTimer(plugin.settings().lockSeconds());
@@ -123,7 +128,7 @@ final class Game {
     }
 
     boolean plays(Player player) {
-        return plugin.settings().gameModes().contains(player.getGameMode());
+        return !blocked.contains(player.getUniqueId()) && plugin.settings().gameModes().contains(player.getGameMode());
     }
 
     List<Player> participants() {
@@ -141,6 +146,16 @@ final class Game {
         if (phase == Phase.RUNNING) {
             return "이미 진행 중입니다. 처음부터 하려면 stop 후 다시 start 하세요.";
         }
+        blocked.clear();
+        session = UUID.randomUUID();
+        List<Player> prepared = new ArrayList<>();
+        for (Player player : participants()) {
+            if (!originals.protect(player, session, plugin.settings())) {
+                prepared.forEach(originals::restore);
+                return "개인 물품을 안전하게 저장하지 못해 시작을 취소했습니다. 서버 로그를 확인하세요.";
+            }
+            prepared.add(player);
+        }
         credits.cancel();
         shared.reset();
         players.clear();
@@ -150,14 +165,15 @@ final class Game {
         timer.setInterval(plugin.settings().lockSeconds());
         timer.start();
         nextSlot = shared.pickNext(random, plugin.settings().hotbarLast());
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (!plays(player)) {
-                continue;
-            }
-            if (player.isDead()) {
-                continue;
-            }
-            attach(player);
+        if (!plugin.saveState()) {
+            phase = Phase.IDLE;
+            timer.stop();
+            prepared.forEach(originals::restore);
+            return "게임 파일 저장에 실패해 시작을 취소했습니다.";
+        }
+        for (Player player : prepared) {
+            link(player);
+
             AttributeInstance maxHealth = player.getAttribute(Attribute.MAX_HEALTH);
             player.setHealth(maxHealth == null ? 20 : maxHealth.getValue());
             player.setFoodLevel(20);
@@ -177,23 +193,22 @@ final class Game {
         return null;
     }
 
-    /** Ends the game. Everyone keeps a copy of the shared inventory and the locked slots come back. */
-    void stop() {
-        if (phase == Phase.IDLE) {
-            return;
+    /** Commit the end before returning originals, so a failed write cannot silently reopen a finished game. */
+    boolean stop() {
+        if (phase == Phase.IDLE) { return true; }
+        if (phase == Phase.RUNNING && !finish(Phase.IDLE)) { return false; }
+        if (phase == Phase.CLEARED) {
+            phase = Phase.IDLE;
+            if (!plugin.saveState()) { phase = Phase.CLEARED; return false; }
         }
-        if (phase == Phase.RUNNING) {
-            release();
-        }
-        phase = Phase.IDLE;
         timer.stop();
         credits.cancel();
         players.clear();
         shared.reset();
         finisher = null;
         nextSlot = -1;
-        plugin.saveState();
         updateBar();
+        return true;
     }
 
     boolean pause() {
@@ -229,7 +244,7 @@ final class Game {
                 if (!linked) {
                     attach(player);
                 }
-                if (first == null) {
+                if (first == null && storage.linked(player)) {
                     first = player;
                 }
             } else if (linked) {
@@ -366,11 +381,12 @@ final class Game {
                 || participants().stream().noneMatch(player -> player.getWorld().equals(world))) {
             return;
         }
-        release();
-        phase = Phase.CLEARED;
         finisher = killer == null ? null : killer.getName();
+        if (!finish(Phase.CLEARED)) {
+            finisher = null;
+            return;
+        }
         shared.clearItems();
-        plugin.saveState();
         updateBar();
         credits.play(roll());
     }
@@ -386,6 +402,11 @@ final class Game {
     }
 
     void onJoin(Player player) {
+        blocked.remove(player.getUniqueId());
+        if (!player.isDead() && !recoverBeforeJoin(player)) {
+            blocked.add(player.getUniqueId());
+            return;
+        }
         if (phase == Phase.RUNNING && plays(player) && !player.isDead()) {
             attach(player);
         } else {
@@ -398,13 +419,24 @@ final class Game {
         }
     }
 
+    private boolean recoverBeforeJoin(Player player) {
+        if (phase != Phase.RUNNING) { return originals.restore(player); }
+        return plays(player) || originals.restoreOlder(player, session);
+    }
+
     private void attach(Player player) {
-        if (!storage.linked(player)) {
-            // Finish the old personal menu before the player can write into the shared pool.
-            player.closeInventory();
-            player.setItemOnCursor(null);
-            storage.link(player);
+        if (storage.linked(player) || blocked.contains(player.getUniqueId())) { return; }
+        if (!originals.protect(player, session, plugin.settings())) {
+            blocked.add(player.getUniqueId());
+            return;
         }
+        link(player);
+    }
+
+    private void link(Player player) {
+        player.closeInventory();
+        player.setItemOnCursor(null);
+        storage.link(player);
         players.putIfAbsent(player.getUniqueId(), player.getName());
     }
 
@@ -426,18 +458,27 @@ final class Game {
         }
     }
 
-    /** Settle all menus before making the documented final copy for online players. */
-    private void release() {
+    /** Online players recover immediately. Offline/dead players keep their durable originals. */
+    private boolean finish(Phase next) {
         sync();
-        List<? extends Player> linked = Bukkit.getOnlinePlayers().stream().filter(storage::linked).toList();
-        for (Player player : linked) {
-            player.closeInventory();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (storage.linked(player)) { player.closeInventory(); }
         }
-        ItemStack[] finalItems = snapshot();
-        for (Player player : linked) {
-            storage.unlink(player);
-            player.getInventory().setContents(finalItems);
+        phase = next;
+        if (!plugin.saveState()) {
+            phase = Phase.RUNNING;
+            timer.pause();
+            broadcast(Component.text("저장하지 못해 게임을 일시정지했습니다. 저장 공간을 확인해 주세요.", NamedTextColor.RED));
+            return false;
         }
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (storage.linked(player)) { storage.unlink(player); }
+        }
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (!player.isDead()) { originals.restore(player); }
+        }
+        blocked.clear();
+        return true;
     }
 
     void onDeath(PlayerDeathEvent event) {
@@ -470,12 +511,23 @@ final class Game {
         ItemStack cursor = player.getItemOnCursor().clone();
         player.setItemOnCursor(null);
         addToDrops(cursor, drops);
-        if (player.getOpenInventory().getTopInventory() instanceof CraftingInventory table) {
+        Inventory top = player.getOpenInventory().getTopInventory();
+        if (top instanceof CraftingInventory table) {
             ItemStack[] matrix = table.getMatrix();
             for (ItemStack item : matrix) {
                 addToDrops(item, drops);
             }
             table.setMatrix(new ItemStack[matrix.length]);
+        } else {
+            // Closing a transient menu returns the inputs to the shared inventory. It is about
+            // to be erased, so collect those inputs exactly once before closing the window.
+            // Never take a preview/output slot, a chest, furnace or other persistent storage.
+            int inputs = MenuInputs.count(top.getType().name());
+            for (int slot = 0; slot < inputs && slot < top.getSize(); slot++) {
+                ItemStack item = top.getItem(slot);
+                addToDrops(item, drops);
+                top.setItem(slot, null);
+            }
         }
         player.closeInventory();
     }
@@ -490,6 +542,8 @@ final class Game {
     void onRespawn(Player player) {
         if (phase == Phase.RUNNING && plays(player)) {
             attach(player);
+        } else if (!recoverBeforeJoin(player)) {
+            blocked.add(player.getUniqueId());
         }
     }
 
@@ -572,16 +626,18 @@ final class Game {
 
     void save(YamlConfiguration yaml) {
         sinceSave = 0;
+        yaml.set("format", 2);
         yaml.set("phase", phase.name());
         if (phase == Phase.IDLE) {
             return;
         }
+        yaml.set("session", session.toString());
         yaml.set("paused", timer.paused());
         yaml.set("remaining", timer.remaining());
         yaml.set("elapsed", elapsed);
         yaml.set("next-slot", nextSlot);
         yaml.set("locked", shared.lockedSlots());
-        ItemStack[] items = snapshot();
+        ItemStack[] items = phase == Phase.CLEARED ? new ItemStack[SharedSlots.SIZE] : snapshot();
         yaml.set("items", Base64.getEncoder().encodeToString(ItemStack.serializeItemsAsBytes(items)));
         ConfigurationSection section = yaml.createSection("players");
         players.forEach((id, name) -> section.set(id.toString(), name));
@@ -593,6 +649,9 @@ final class Game {
         Phase saved = Phase.valueOf(yaml.getString("phase", "IDLE"));
         if (saved == Phase.IDLE) {
             return;
+        }
+        if (yaml.contains("session")) {
+            session = UUID.fromString(yaml.getString("session", ""));
         }
         List<ItemStack> items = new ArrayList<>();
         for (ItemStack item : StateFiles.readItems(yaml)) {

@@ -56,12 +56,12 @@ final class InveCatCommand implements CommandExecutor, TabCompleter {
                     return true;
                 }
                 boolean wasCleared = game.phase() == Game.Phase.CLEARED;
-                game.stop();
+                if (!game.stop()) { error(sender, "저장에 실패해 종료를 취소했습니다."); return true; }
                 if (wasCleared) {
                     reply(sender, "클리어 화면을 닫았습니다.");
                     return true;
                 }
-                Game.broadcast(Component.text("게임 종료! 사라진 칸이 돌아오고 각자 지금 인벤토리를 그대로 가집니다.", NamedTextColor.YELLOW));
+                Game.broadcast(Component.text("게임 종료! 개인 소지품을 복원합니다. 미접속·사망 중인 분은 재접속·리스폰 때 복원됩니다.", NamedTextColor.YELLOW));
             }
             case "pause" -> {
                 if (game.pause()) {
@@ -201,7 +201,7 @@ final class InveCatCommand implements CommandExecutor, TabCompleter {
     private void help(CommandSender sender, String label, boolean admin) {
         reply(sender, "InveCat - 인벤토리 공유, " + LockTimer.words(plugin.game().timer().interval()) + "마다 한 칸씩 사라짐, 엔더 드래곤 처치 시 클리어");
         if (admin) {
-            line(sender, "/" + label + " start · stop  시작 (모두의 인벤토리를 비움) · 종료");
+            line(sender, "/" + label + " start · stop  시작 (개인 물품 백업 후 공유) · 종료 (개인 물품 복원)");
             line(sender, "pause · resume  타이머 일시정지 · 재개");
             line(sender, "interval <시간>  칸이 사라지는 주기 (저장됨). 숫자만 쓰면 분: 10 = 10분, 30s, 1m30s");
             line(sender, "time <시간> · add <시간>  다음 칸까지 남은 시간 지정 · 늘리기 (-10 이면 줄이기)");

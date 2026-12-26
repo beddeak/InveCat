@@ -88,13 +88,15 @@ public final class InveCatPlugin extends JavaPlugin {
         reloadSettings();
     }
 
-    void saveState() {
+    boolean saveState() {
         try {
             YamlConfiguration yaml = new YamlConfiguration();
             game.save(yaml);
             state.write(yaml);
+            return true;
         } catch (IOException | RuntimeException e) {
             getLogger().log(Level.SEVERE, "게임 상태를 저장하지 못했습니다. 이전 data.yml을 유지합니다.", e);
+            return false;
         }
     }
 }
